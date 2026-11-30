@@ -1532,12 +1532,19 @@ mod tests {
     }
 
     /// Timeline semaphores are enabled when the physical device reports
-    /// Vulkan 1.2 support (Goldenweek's present-wait chain depends on
-    /// them). Regression for 03252: creating a timeline semaphore on a
-    /// borrowed device must be valid, not lenient-driver luck.
+    /// Vulkan 1.2 support. This test verifies creation + counter read —
+    /// i.e. that the feature is genuinely enabled, not
+    /// lenient-driver luck. **Layer enforcement (03252 et al.) lives in
+    /// the gate harness, not here**: validation layers LOG spec
+    /// violations, they do not fail the process, so an in-test
+    /// "layer-clean" claim would require installing a debug callback on
+    /// the Zunesha instance — out of scope for this parked branch (the
+    /// multi-frame arc that revives it can add one if it wants
+    /// test-level enforcement; until then the gate recipe is the
+    /// enforcement point).
     #[test]
     #[serial]
-    fn timeline_semaphore_creatable_and_layer_clean() {
+    fn timeline_semaphore_creatable() {
         let device = match VulkanDevice::init_with(pinned(InitRequest::prefer_graphics())) {
             Ok(d) => d,
             Err(e) => {
