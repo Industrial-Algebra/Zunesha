@@ -477,6 +477,45 @@ impl MetalDevice {
         unsafe { (*(buffer.raw as *const MetalBufferInner)).buffer }
     }
 
+    /// Reports whether `buffer` was created by THIS device.
+    ///
+    /// Closes the opaque-handle trust boundary for buffer adoption across
+    /// crates (Goldenweek-Metal's `import_zunesha_buffer`): a buffer
+    /// created by a *different* `MTLDevice` — reachable on multi-GPU Macs
+    /// via `device_hint` — must be rejected by consumers before it is bound
+    /// into this device's command encoders (Metal resources are
+    /// per-device). The mirror of the Vulkan backend's `owns_buffer`
+    /// (`VulkanDevice::owns_buffer` on Linux/Windows).
+    ///
+    /// Two checks, in order:
+    ///
+    /// 1. **Discriminant** — the drop function pointer must be
+    ///    `drop_metal_buffer`. A foreign box (a Vulkan backend's buffer)
+    ///    is reported as not-owned rather than mis-unboxed. Only one
+    ///    backend's drop fn exists in any given binary (the backends are
+    ///    target-exclusive), so this case is not constructible today; the
+    ///    check is belt-and-suspenders and documents intent.
+    /// 2. **Identity** — the buffer's creating `MTLDevice` pointer must be
+    ///    this device's. Note the deliberate asymmetry with the Vulkan
+    ///    mirror: `MTLCreateSystemDefaultDevice` returns a per-GPU
+    ///    singleton, so two `MetalDevice` instances on one GPU share the
+    ///    pointer and **both** answer `true` for each other's buffers. That
+    ///    is the correct answer — the resources are the same device's, so
+    ///    binding is legal; the consumers' own serialization (the
+    ///    buffer's `readback_lock`) covers the shared-mapping case.
+    pub fn owns_buffer(&self, buffer: &crate::Buffer) -> bool {
+        // `fn_addr_eq` — the std-blessed function-pointer identity test
+        // (plain `!=` is `unpredictable-function-pointer-comparisons`
+        // under newer clippy).
+        if !std::ptr::fn_addr_eq(buffer.drop_fn, drop_metal_buffer as fn(*mut c_void)) {
+            return false; // not a Metal-backend buffer
+        }
+        // Safety: the drop_fn discriminant proves the box is a
+        // MetalBufferInner.
+        let inner = unsafe { &*(buffer.raw as *const MetalBufferInner) };
+        core::ptr::eq(inner.device, self.device)
+    }
+
     /// The MTLCommandQueue handle Zunesha owns (same value as
     /// `queues().compute.raw` and `queues().graphics`).
     ///
@@ -900,6 +939,37 @@ mod tests {
     /// (preference, not requirement — mirrors Vulkan selection).
     #[test]
     #[serial]
+    fn owns_buffer_answers_for_its_own_buffers() {
+        let Some(device) = test_device() else { return };
+        let buffer = device
+            .create_buffer(&[1u32, 2, 3, 4])
+            .expect("create_buffer");
+        assert!(
+            device.owns_buffer(&buffer),
+            "the creating device must own its buffer"
+        );
+    }
+
+    /// Mirror of the Vulkan test: a buffer answers to the device that
+    /// created it, and only that device. `MTLCreateSystemDefaultDevice`
+    /// returns a per-GPU singleton, so two `MetalDevice` instances on one
+    /// GPU share the MTLDevice pointer and legitimately both answer true —
+    /// the same-GPU case is a documented pass-through, not a rejection.
+    #[test]
+    #[serial]
+    fn owns_buffer_same_gpu_instances_share_ownership() {
+        let Some(a) = test_device() else { return };
+        let Some(b) = test_device() else { return };
+        let buf = a.create_buffer(&[1u32, 2, 3, 4]).expect("buffer");
+        assert!(a.owns_buffer(&buf), "creator owns");
+        assert!(
+            b.owns_buffer(&buf),
+            "same-GPU singleton: the second instance answers for it too"
+        );
+    }
+
+    #[test]
+    #[serial]
     fn buffer_roundtrip_shared() {
         let Some(device) = test_device() else { return };
         assert_eq!(device.buffer_placement(), MemoryPlacement::HostVisible);
@@ -912,6 +982,9 @@ mod tests {
             .expect("create_buffer (shared)");
         let output: Vec<f32> = device.read_buffer(&buffer).expect("read_buffer (shared)");
         assert_eq!(output, input);
+
+        // Buffer ownership: the creator answers for its own buffer.
+        assert!(device.owns_buffer(&buffer), "creator owns");
 
         // Byte-pattern round-trip (a different Pod shape).
         let bytes: Vec<u8> = (0..64_u8)

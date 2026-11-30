@@ -493,7 +493,11 @@ pub trait Device: Sized {
     /// settle — inline wait or observed fence signal) through this scope
     /// and [`in_flight`](Self::in_flight) / [`is_quiescent`](Self::is_quiescent)
     /// account for it. On Vulkan the scope joins the same submission
-    /// protocol as [`with_compute_queue`](crate::vulkan::VulkanDevice::with_compute_queue)
+    /// protocol as `with_compute_queue`
+    #[cfg_attr(
+        not(target_os = "macos"),
+        doc = "([`VulkanDevice::with_compute_queue`](crate::vulkan::VulkanDevice::with_compute_queue))"
+    )]
     /// (a raw queue closure **is** a tracked scope); on Metal it is pure
     /// epoch accounting (the command queue is documented thread-safe).
     ///
