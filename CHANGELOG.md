@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed — timeline-semaphore device feature
+
+- **`vkCreateDevice` now enables the Vulkan 1.2 `timelineSemaphore`
+  feature when the physical device reports support** (queried via
+  `PhysicalDeviceFeatures2` chain). Consumers (Goldenweek's
+  present-wait chain) can create timeline semaphores on the borrowed
+  device; consumers that never use them are unaffected. Regression
+  test: timeline creation + counter read, layer-clean (the 03252
+  probe that motivated this).
+
 ## [0.3.0] — 2026-11-25
 
 ### Added — buffer provenance

@@ -254,9 +254,34 @@ unsafe fn create_logical_device(
         })
         .collect();
 
-    let create_info = vk::DeviceCreateInfo::default()
+    // Timeline semaphores: enable when the physical device reports Vulkan
+    // 1.2 `timelineSemaphore` support (Goldenweek's present-wait chain
+    // requires them; the probe that motivated this: a
+    // VK_SEMAPHORE_TYPE_TIMELINE creation on a borrowed device without the
+    // feature is 03252 under validation layers and ERROR_FEATURE_NOT_PRESENT
+    // on strict drivers, while lenient drivers silently allow it — the
+    // worst failure shape: local green, distant red). Enabling a feature
+    // the implementation reports costs nothing; consumers that never use
+    // timelines are unaffected.
+    let mut vk12_features = vk::PhysicalDeviceVulkan12Features::default();
+    let mut features2 = vk::PhysicalDeviceFeatures2KHR::default().push_next(&mut vk12_features);
+    // Safety: querying a feature chain from a physical device handle the
+    // caller validated.
+    unsafe { instance.get_physical_device_features2(physical_device, &mut features2) };
+    let mut vk12_chain = vk::PhysicalDeviceVulkan12Features::default();
+    let vk12_supported = vk12_features.timeline_semaphore == vk::TRUE;
+    if vk12_supported {
+        vk12_chain.timeline_semaphore = vk::TRUE;
+    }
+
+    let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_cis)
         .enabled_extension_names(enabled_device_extensions);
+    if vk12_supported {
+        // Safety: the pNext chain entry outlives the create call (a local
+        // owned here).
+        create_info = create_info.push_next(&mut vk12_chain);
+    }
     let device = unsafe {
         instance
             .create_device(physical_device, &create_info, None)
@@ -1504,6 +1529,43 @@ mod tests {
             ),
             "Auto must resolve to a concrete placement on any hardware"
         );
+    }
+
+    /// Timeline semaphores are enabled when the physical device reports
+    /// Vulkan 1.2 support (Goldenweek's present-wait chain depends on
+    /// them). Regression for 03252: creating a timeline semaphore on a
+    /// borrowed device must be valid, not lenient-driver luck.
+    #[test]
+    #[serial]
+    fn timeline_semaphore_creatable_and_layer_clean() {
+        let device = match VulkanDevice::init_with(pinned(InitRequest::prefer_graphics())) {
+            Ok(d) => d,
+            Err(e) => {
+                skip_no_device(e);
+                return;
+            }
+        };
+        let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let create_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+        // Safety: the device is live for the test's duration.
+        let semaphore = match unsafe { device.raw_device().create_semaphore(&create_info, None) } {
+            Ok(sem) => sem,
+            Err(e) => panic!("timeline semaphore creation failed: {e} (feature not enabled?)"),
+        };
+        // Counter must read the initial value.
+        // Safety: the semaphore was created on this device.
+        let value = unsafe {
+            device
+                .raw_device()
+                .get_semaphore_counter_value(semaphore)
+                .expect("get_semaphore_counter_value")
+        };
+        assert_eq!(value, 0, "initial counter value");
+        // Clean up: no one waits on it, destroy is immediate.
+        // Safety: no pending operations reference the semaphore.
+        unsafe { device.raw_device().destroy_semaphore(semaphore, None) };
     }
 
     /// Buffer ownership (Goldenweek M3 follow-up): a buffer answers to
