@@ -968,6 +968,108 @@ mod tests {
         );
     }
 
+    /// The rejection arm, built synthetically (review r1 P2): a buffer box
+    /// whose `device` is NOT this device's `MTLDevice` must be rejected.
+    /// Single-GPU hardware cannot produce this through the public API — the
+    /// system default device is a singleton — so the inner is fabricated
+    /// directly. Without this test, a broken identity comparison is
+    /// invisible: replacing it with `true` leaves every other test green.
+    #[test]
+    #[serial]
+    fn owns_buffer_rejects_foreign_device_buffer() {
+        let Some(device) = test_device() else { return };
+        // A second, distinct MTLDevice pointer. On single-GPU hardware
+        // `MTLCopyAllDevices` yields one entry equal to `device.device`, so
+        // fabricate a non-null pointer that is provably not the real one.
+        let foreign_device = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert!(!core::ptr::eq(foreign_device, device.device));
+        let buffer = synthetic_buffer(foreign_device);
+        // A guard, so the synthetic box is reclaimed even when the
+        // assertion below unwinds: the buffer's real drop fn would send
+        // `release` to the null inner MTLBuffer and abort (SIGABRT), which
+        // would mask a clean test failure behind a process abort.
+        let _reclaim = ReclaimOnDrop(buffer);
+        assert!(
+            !device.owns_buffer(&_reclaim.0),
+            "a buffer created by a different MTLDevice must be rejected"
+        );
+    }
+
+    /// Reclaims a [`synthetic_buffer`] box on drop — without the objc
+    /// destructor, which is unsafe on a null inner buffer. Lets the
+    /// foreign-device test fail cleanly (assert → unwind → guard) instead
+    /// of aborting the test process.
+    struct ReclaimOnDrop(crate::Buffer);
+
+    impl Drop for ReclaimOnDrop {
+        fn drop(&mut self) {
+            // Safety: the wrapped buffer came from `synthetic_buffer`.
+            // `reclaim_synth` frees the box AND nulls `raw`, so the buffer's
+            // own (real, objc) drop fn that runs right after is a no-op.
+            unsafe { reclaim_synth(&mut self.0) };
+        }
+    }
+
+    /// The discriminant arm, built synthetically (review r1 P2): a box with
+    /// a FOREIGN drop function must be reported not-owned before any unbox
+    /// — even when its bytes would alias a plausible inner. Not
+    /// constructible through the public API today (backends are
+    /// target-exclusive), so the box is fabricated directly.
+    #[test]
+    #[serial]
+    fn owns_buffer_rejects_foreign_drop_fn() {
+        let Some(device) = test_device() else { return };
+        // An inner whose device pointer WOULD match this device, behind a
+        // foreign drop fn: the discriminant must fire before the identity
+        // check, so this is not-owned despite the matching pointer.
+        let mut buffer = synthetic_buffer(device.device);
+        buffer.drop_fn = foreign_drop_fn;
+        let _reclaim = ReclaimOnDrop(buffer);
+        assert!(
+            !device.owns_buffer(&_reclaim.0),
+            "a foreign drop fn must report not-owned (discriminant fires first)"
+        );
+    }
+
+    /// A drop function that is NOT `drop_metal_buffer` — stands in for a
+    /// foreign backend's destructor in the discriminant test.
+    fn foreign_drop_fn(_: *mut c_void) {}
+
+    /// Fabricate a `Buffer` whose inner claims `device` created it. No MTL
+    /// objects are touched (null handles). The drop fn is the REAL
+    /// `drop_metal_buffer` so the discriminant arm passes and the identity
+    /// arm is what is under test; the test therefore reclaims the box via
+    /// [`reclaim_synth`] BEFORE the buffer's own `Drop` runs — the real
+    /// destructor sends `release` to `inner.buffer`, which aborts on a
+    /// null objc object (observed: "null reference produced", SIGABRT).
+    fn synthetic_buffer(device: *mut c_void) -> crate::Buffer {
+        let inner = Box::new(MetalBufferInner {
+            buffer: std::ptr::null_mut(),
+            staging: None,
+            mapped: std::ptr::null_mut(),
+            size: 0,
+            device,
+            readback_lock: std::sync::Mutex::new(()),
+        });
+        crate::Buffer {
+            raw: Box::into_raw(inner) as *mut c_void,
+            len: 0,
+            drop_fn: drop_metal_buffer,
+        }
+    }
+
+    /// Reclaim a [`synthetic_buffer`] without running its objc destructor.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must have come from `synthetic_buffer`, un-leaked.
+    unsafe fn reclaim_synth(buffer: &mut crate::Buffer) {
+        // Safety: per the function contract, `raw` is a live
+        // `Box<MetalBufferInner>` from `synthetic_buffer`.
+        drop(unsafe { Box::from_raw(buffer.raw as *mut MetalBufferInner) });
+        buffer.raw = std::ptr::null_mut(); // the real drop fn tolerates null
+    }
+
     #[test]
     #[serial]
     fn buffer_roundtrip_shared() {
