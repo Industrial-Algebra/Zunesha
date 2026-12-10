@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`INDEX_BUFFER` in the created-buffer usage set.** Zunesha buffers
+  now carry `VK_BUFFER_USAGE_INDEX_BUFFER_BIT` alongside storage/vertex/
+  transfer (usage is immutable at creation, so the flag rides every
+  buffer). Goldenweek's indexed drawing binds Zunesha buffers as index
+  buffers; without the flag every such bind is
+  VUID-vkCmdBindIndexBuffer-buffer-08784-invalid — layer-visible even on
+  drivers that present leniently. Regression test records an index bind
+  into a graphics-family command buffer (the gate harness asserts layer
+  cleanliness).
 ### Added — Metal buffer provenance
 
 - **`MetalDevice::owns_buffer`** — the Metal mirror of 0.3's

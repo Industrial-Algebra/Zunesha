@@ -1051,11 +1051,17 @@ impl VulkanDevice {
         })
     }
 
-    /// Buffer usage flags broad enough for both compute (storage) and graphics
-    /// (vertex) consumers — a Zunesha buffer serves either.
+    /// Buffer usage flags broad enough for compute (storage) and graphics
+    /// (vertex, index) consumers — a Zunesha buffer serves either.
+    /// `INDEX_BUFFER` added 0.3.1: Goldenweek's indexed drawing binds
+    /// Zunesha buffers as index buffers, and usage is immutable at
+    /// creation — omitting the flag makes every index bind
+    /// VUID-vkCmdBindIndexBuffer-buffer-08784-invalid (layer-visible even
+    /// on lenient drivers; layer-proven on Intel/Mesa).
     fn buffer_usage() -> vk::BufferUsageFlags {
         vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST
     }
@@ -1528,6 +1534,72 @@ mod tests {
         let buf = a.create_buffer(&[1u32, 2, 3, 4]).expect("buffer");
         assert!(a.owns_buffer(&buf), "creator owns");
         assert!(!b.owns_buffer(&buf), "second device does not own");
+    }
+
+    /// Goldenweek's indexed drawing binds Zunesha buffers as index buffers
+    /// (`vkCmdBindIndexBuffer`), and buffer usage is immutable at creation.
+    /// Regression for VUID-vkCmdBindIndexBuffer-buffer-08784: record a bind
+    /// of a Zunesha-created buffer into a raw command buffer. **Layer
+    /// enforcement lives in the gate harness** (layers log, they do not
+    /// fail the process — the PR #25 r1 P2 lesson): this test exercises
+    /// the operation; running it under `VK_LAYER_KHRONOS_validation` is
+    /// where the 08784 absence is asserted.
+    #[test]
+    #[serial]
+    fn index_buffer_bindable() {
+        let device = match VulkanDevice::init_with(pinned(InitRequest::prefer_graphics())) {
+            Ok(d) => d,
+            Err(e) => {
+                skip_no_device(e);
+                return;
+            }
+        };
+        let buf = device
+            .create_buffer(&[0u16, 1, 2, 0, 2, 3])
+            .expect("buffer");
+
+        let raw = device.raw_device();
+        // cmd_bind_index_buffer requires a GRAPHICS-family command pool
+        // (VUID-vkCmdBindIndexBuffer-commandBuffer-cmdpool — the layers
+        // caught the first cut using the compute family).
+        let Some(gfx) = device.queues().graphics else {
+            eprintln!("skipping: no graphics queue for the index-bind test");
+            return;
+        };
+        let family = gfx.family_index;
+
+        unsafe {
+            let pool = raw
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+                        .queue_family_index(family),
+                    None,
+                )
+                .expect("command pool");
+            let cmd = raw
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .expect("command buffer")[0];
+            raw.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .expect("begin");
+            // The 08784 surface: binding a Zunesha buffer as an index
+            // buffer. Under layers, a missing INDEX_BUFFER usage flag is
+            // logged here — before any submit.
+            raw.cmd_bind_index_buffer(cmd, device.raw_buffer(&buf), 0, vk::IndexType::UINT16);
+            raw.end_command_buffer(cmd).expect("end");
+
+            raw.free_command_buffers(pool, &[cmd]);
+            raw.destroy_command_pool(pool, None);
+        }
     }
 
     #[test]
