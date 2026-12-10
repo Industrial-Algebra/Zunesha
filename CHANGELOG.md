@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — Metal buffer provenance
+
+- **`MetalDevice::owns_buffer`** — the Metal mirror of 0.3's
+  `VulkanDevice::owns_buffer`: drop-function discriminant via `fn_addr_eq`
+  + creating-`MTLDevice` pointer identity. Closes the opaque-handle trust
+  boundary for Goldenweek-Metal's `import_zunesha_buffer`: a buffer from a
+  *different* `MTLDevice` (multi-GPU Macs) is rejected by consumers before it
+  is bound into this device's encoders (Metal resources are per-device).
+  Same-GPU `MetalDevice` instances share the per-GPU `MTLDevice` singleton
+  and therefore both answer `true` — documented as the correct answer (the
+  resources are the same device's), with a test pinning it.
+
+### Fixed — docs
+
+- `cargo doc --all-features -D warnings` was broken on macOS: the
+  `with_dispatch` docs linked `crate::vulkan::VulkanDevice::with_compute_queue`,
+  which does not exist on that target. The link is now conditional on the
+  Vulkan backend being compiled (surfaced by the Metal provenance work —
+  the doc job runs on Linux, which never saw it).
 ## [0.3.0] — 2026-11-25
 
 ### Added — buffer provenance
